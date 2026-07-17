@@ -926,6 +926,10 @@ def _pairwise_distance_riemann(X, Y=None, squared=False):
     pairwise_distance
     distance_riemann
     """
+    import multiprocessing
+    from joblib import Parallel, delayed
+    from tqdm import tqdm
+
     XisY = False
     if Y is None:
         XisY = True
@@ -933,16 +937,47 @@ def _pairwise_distance_riemann(X, Y=None, squared=False):
     xp = get_namespace(X, Y)
 
     n_matrices_X, n_matrices_Y = len(X), len(Y)
-    Xinv12 = invsqrtm(X)
+    n_jobs = multiprocessing.cpu_count()
+
+    # 1. Ускоренное предвычисление обратных матриц (invsqrtm) параллельно батчами
+    chunk_size = max(1, n_matrices_X // n_jobs)
+    X_chunks = [X[j:j + chunk_size] for j in range(0, n_matrices_X, chunk_size)]
+
+    def _invsqrtm_chunk(chunk):
+        return invsqrtm(chunk)
+
+    Xinv12_chunks = Parallel(n_jobs=n_jobs)(
+        delayed(_invsqrtm_chunk)(chunk) 
+        for chunk in tqdm(X_chunks, desc="Precomputing invsqrtm")
+    )
+    
+    # Сборка предвычисленных матриц обратно (через стандартный Array API)
+    if hasattr(xp, 'concat'):
+        Xinv12 = xp.concat(Xinv12_chunks, axis=0)
+    else:
+        Xinv12 = xp.concatenate(Xinv12_chunks, axis=0)
+
     dist = xp.zeros(
         (n_matrices_X, n_matrices_Y),
         dtype=X.real.dtype, device=xpd(X),
     )
 
-    # row by row so it fits in memory
-    for i, x_ in enumerate(Xinv12):
+    # 2. Локальная функция для параллельного вычисления строк матрицы попарных расстояний
+    def _compute_row(i):
+        x_ = Xinv12[i]
+        # Вычисляем матрицу расстояний для одной строки
         evals_ = xp.linalg.eigvalsh(x_ @ Y[i * XisY:] @ x_)
         d2 = xp.sum(xp.log(evals_) ** 2, axis=-1)
+        return i, d2
+
+    # Параллельное вычисление на максимальном числе ядер CPU
+    results = Parallel(n_jobs=n_jobs)(
+        delayed(_compute_row)(i) 
+        for i in tqdm(range(n_matrices_X), desc="Pairwise Riemann Distances")
+    )
+
+    # Запись результатов в итоговую матрицу (row by row)
+    for i, d2 in results:
         dist[i, i * XisY:] = d2
 
     if XisY:
